@@ -1,13 +1,19 @@
 #!/usr/bin/env python3
 # ============================================================
-#  ezmaker_scraper_api.py  —  Single-file API + worker + test UI
+#  ezmaker_scraper_api.py  —  Single-file API + worker + test UI + debug
 #
 #  INSTALL:
 #     pip install -r requirements.txt
-#     playwright install chromium
 #
 #  RUN:
 #     python ezmaker_scraper_api.py
+#
+#  ENDPOINTS:
+#     GET  /                      -> test UI
+#     POST /v1/edit-image         -> multipart: image, prompt, aspect
+#     GET  /v1/result/{job_id}    -> poll job (returns image when done)
+#     GET  /debug/page            -> what the browser sees on ezmaker.ai
+#     GET  /health                -> liveness
 # ============================================================
 
 import asyncio
@@ -40,7 +46,7 @@ GENERATE_TIMEOUT_MS = 300_000
 TARGET_URL = "https://ezmaker.ai/image-to-image/#img-img"
 ASPECT_RATIOS = {"Default", "1:1", "3:2", "2:3", "9:16", "16:9", "3:4", "4:3"}
 
-MAX_CONCURRENT_BROWSERS = 1          # keep 1 on Render free/starter
+MAX_CONCURRENT_BROWSERS = 1   # keep 1 on Render free/starter
 
 os.makedirs(RESULTS_DIR, exist_ok=True)
 os.makedirs(UPLOADS_DIR, exist_ok=True)
@@ -64,22 +70,20 @@ class EzmakerWorker:
     async def _launch_browser(self):
         args = [
             "--no-sandbox",
-            "--disable-dev-shm-usage",        # critical in Docker/Render
+            "--disable-dev-shm-usage",
             "--disable-gpu",
             "--disable-software-rasterizer",
             "--no-zygote",
             "--disable-setuid-sandbox",
             "--disable-blink-features=AutomationControlled",
             "--disable-features=IsolateOrigins,site-per-process",
-            "--single-process",               # big memory saver
+            "--single-process",
             "--disable-extensions",
             "--disable-background-networking",
         ]
         try:
             self._browser = await self._pw.chromium.launch(
-                headless=True, args=args,
-                timeout=90_000,
-            )
+                headless=True, args=args, timeout=90_000)
             log.info("Chromium launched OK")
         except Exception:
             log.error("CHROMIUM LAUNCH FAILED:\n%s", traceback.format_exc())
@@ -109,7 +113,8 @@ class EzmakerWorker:
                 locale="en-US",
             )
         self._page = await self._ctx.new_page()
-        await self._page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=90_000)
+        await self._page.goto(TARGET_URL, wait_until="domcontentloaded",
+                              timeout=90_000)
         await self._page.wait_for_timeout(4000)
         return self._page
 
@@ -118,7 +123,6 @@ class EzmakerWorker:
             try:
                 return await self._edit_inner(image_path, prompt, aspect)
             except Exception:
-                # dump full traceback to logs, re-raise with it attached
                 tb = traceback.format_exc()
                 log.error("edit() failed:\n%s", tb)
                 raise RuntimeError(tb) from None
@@ -126,11 +130,10 @@ class EzmakerWorker:
     async def _edit_inner(self, image_path: str, prompt: str, aspect: str) -> str:
         page = await self._ensure_page()
 
-        # clean state per job
         await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=90_000)
         await page.wait_for_timeout(2000)
 
-        # 1. Upload source image  (ADJUST selector if needed)
+        # 1. Upload  (ADJUST selector if needed)
         await page.locator("input[type='file']").first.set_input_files(image_path)
         await page.wait_for_timeout(2500)
 
@@ -149,7 +152,7 @@ class EzmakerWorker:
         await page.locator("button:has-text('Generate')").first.click()
         log.info("generation submitted, waiting for result...")
 
-        # 5. Wait for result image  (ADJUST selector if needed)
+        # 5. Result  (ADJUST selector if needed)
         result_img = page.locator(
             ".result-image img, img[alt*='result'], "
             "img[src*='output'], img[src*='result']"
@@ -172,7 +175,6 @@ class EzmakerWorker:
         log.info("result saved -> %s", out_path)
         return out_path
 
-    # ---------- startup self-test: surfaces launch errors immediately ----------
     async def self_test(self):
         try:
             page = await self._ensure_page()
@@ -207,18 +209,16 @@ def worker_loop():
         try:
             fut.result(timeout=GENERATE_TIMEOUT_MS / 1000 + 180)
         except Exception as e:
-            JOBS[job_id].update(
-                status="failed",
-                error=f"{type(e).__name__}: {str(e)[:2000]}")
+            JOBS[job_id].update(status="failed",
+                                error=f"{type(e).__name__}: {str(e)[:2500]}",
+                                done_at=time.time())
 
 async def _process_job(job_id, image_path, prompt, aspect):
     try:
         path = await WORKER.edit(image_path, prompt, aspect)
         JOBS[job_id].update(status="done", path=path, done_at=time.time())
     except Exception as e:
-        msg = str(e)
-        if len(msg) > 2500:
-            msg = msg[:2500]
+        msg = str(e)[:2500]
         JOBS[job_id].update(status="failed", error=msg, done_at=time.time())
     finally:
         try:
@@ -244,11 +244,10 @@ def cleanup_old_jobs():
 # ------------------------------------------------------------
 # FASTAPI APP
 # ------------------------------------------------------------
-app = FastAPI(title="Image-to-Image Scrape API", version="1.1")
+app = FastAPI(title="Image-to-Image Scrape API", version="1.2")
 
 @app.on_event("startup")
 async def startup():
-    # launch browser now so failures appear in Render logs at boot
     asyncio.run_coroutine_threadsafe(WORKER.self_test(), LOOP)
 
 @app.post("/v1/edit-image")
@@ -287,6 +286,48 @@ async def get_result(job_id: str):
     if job.get("error"):
         body["error"] = job["error"]
     return JSONResponse(body, status_code=202 if job["status"] != "failed" else 500)
+
+@app.get("/debug/page")
+async def debug_page():
+    """Dumps what the browser actually sees on ezmaker.ai.
+    Read: title (Cloudflare check?), element counts, form elements."""
+    try:
+        fut = asyncio.run_coroutine_threadsafe(_debug_snapshot(), LOOP)
+        return JSONResponse(fut.result(timeout=180))
+    except Exception:
+        return JSONResponse({"error": traceback.format_exc()[-2500:]})
+
+async def _debug_snapshot():
+    try:
+        page = await WORKER._ensure_page()
+        await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=90_000)
+        await page.wait_for_timeout(6000)
+        title = await page.title()
+        url = page.url
+        n_file = await page.locator("input[type='file']").count()
+        n_text = await page.locator("textarea").count()
+        n_gen = await page.locator("button:has-text('Generate')").count()
+        body_text = await page.evaluate("document.body.innerText.substring(0,500)")
+        form_elements = await page.evaluate("""
+            (() => {
+                const els = [...document.querySelectorAll('input[type=file], textarea, button')];
+                return els.slice(0, 20).map(e =>
+                    e.tagName + ' | class=' + (e.className||'').slice(0,100) +
+                    ' | text=' + (e.innerText||e.placeholder||'').slice(0,50)
+                ).join('\\n');
+            })()
+        """)
+        return {
+            "title": title,
+            "url": url,
+            "count_file_inputs": n_file,
+            "count_textareas": n_text,
+            "count_generate_buttons": n_gen,
+            "page_text_sample": body_text,
+            "form_elements": form_elements,
+        }
+    except Exception:
+        return {"error": traceback.format_exc()[-2500:]}
 
 @app.get("/health")
 async def health():
