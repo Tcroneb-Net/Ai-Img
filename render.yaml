@@ -1,0 +1,10 @@
+services:
+  - type: web
+    name: ezmaker-scrape-api
+    runtime: docker
+    plan: starter          # needs ~1GB+ RAM for headless Chromium
+    dockerfilePath: ./Dockerfile
+    healthCheckPath: /health
+    envVars:
+      - key: PORT
+        value: 8000
